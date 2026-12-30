@@ -8,17 +8,14 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not-found]
-    MistralGDPAttention,
-    _expand_householder_updates,
-)
-
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
 from .ops import batch_causal_conv, gdp_decode, read_gdp_states, verify_gdp_window, write_decode_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
+from .upstream import gdp
 
 
 @eager_break_during_capture
@@ -27,7 +24,7 @@ def _attention_into(output, fn, *args):
     output.copy_(fn(*args))
 
 
-class NanoGDP(MistralGDPAttention):
+class NanoGDP(gdp.MistralGDPAttention):
     def get_attn_backend(self):
         return NanoGDPBackend
 
@@ -45,7 +42,7 @@ class NanoGDP(MistralGDPAttention):
         )
 
     def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
-        q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
+        q, k, v, decay, beta = gdp._expand_householder_updates(q, k, v, decay, beta)
         # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64 schedules no work.
         # Extra value channels evolve independently. Keep cache storage at V=64.
         value_dim = v.size(-1)
@@ -172,7 +169,7 @@ class NanoGDP(MistralGDPAttention):
         windows = inputs.unfold(1, weight.size(1), 1)
         filtered = torch.nn.functional.silu((windows.float() * weight.float()).sum(-1)).to(mixed.dtype)
         q, k, v = self._split_qkv(filtered.flatten(0, 1))
-        q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
+        q, k, v, decay, beta = gdp._expand_householder_updates(q, k, v, decay, beta)
         output, snapshots = verify_gdp_window(q, k, v, decay, beta, state, width)
         dest = slots.flatten().long()
         offsets = torch.arange(dest.numel() + 1, device=dest.device, dtype=torch.int32)
@@ -196,8 +193,12 @@ class NanoGDP(MistralGDPAttention):
         offsets = metadata.non_spec_query_start_loc
         slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1].long()
         # MTP reserves extra convolution columns even for a prefill-only
-        # batch. Copy only active rows from the sliced cache.
-        if self.num_spec:
+        # batch. Copy only active rows from the sliced cache. On A2, indexing a
+        # strided hybrid cache can materialize the full pool for every layer.
+        pack_states = conv_cache.device.type == "npu" and get_current_hardware_profile().supports(
+            HardwareCapability.NANO_PACKED_GDP_STATE
+        )
+        if self.num_spec or pack_states:
             history, state = read_gdp_states(conv_cache, state_cache, slots, offsets)
             history = history.transpose(1, 2)
         else:
@@ -229,7 +230,7 @@ class NanoGDP(MistralGDPAttention):
                 prefill.step_chunks,
             )
         # Use the same masked stores during graph warmup, which runs in eager mode.
-        if self.num_spec or (
+        if self.num_spec or pack_states or (
             not metadata.num_prefills and self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
         ):
             write_decode_states(conv_cache, state_cache, history, state, slots, offsets)

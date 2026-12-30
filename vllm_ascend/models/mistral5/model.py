@@ -8,18 +8,20 @@ import torch
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+from vllm.model_executor.layers.mamba.mamba_utils import get_temporal_copy_spec
 from vllm.model_executor.models.utils import AutoWeightsLoader, make_layers, maybe_prefix
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
-from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
 from vllm_ascend.utils import vllm_version_is
 
+from . import upstream
 from .attention import NanoGDP, NanoMQA
 from .logits import AscendMistral5LogitsProcessor
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse import validate_sparse_operators
+from .upstream import model as mistral5
+from .upstream import moe
 from .wide_residual import AscendWideResidualConnection, AscendWideResidualReadout
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
@@ -71,7 +73,7 @@ class NanoMoE(moe.MistralLatentMoE):
         )
 
 
-class NanoBlock(mistral5.Mistral5DecoderLayer):
+class NanoBlock(upstream.DecoderLayer):
     def __init__(self, vllm_config, spec, prefix, layer_idx, sparse):
         nn.Module.__init__(self)
         self.layer_idx = layer_idx
@@ -102,7 +104,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
                 )
 
 
-class NanoModel(mistral5.Mistral5Model):
+class NanoModel(upstream.Model):
     """Construct local layers without changing any vLLM module globals."""
 
     def __init__(self, vllm_config, prefix):
@@ -111,7 +113,7 @@ class NanoModel(mistral5.Mistral5Model):
         self.config = config = vllm_config.model_config.hf_text_config
         spec_config = copy(config)
         spec_config.index_topk = config.nano_topk
-        self.layer_specs = mistral5.get_mistral5_layer_specs(spec_config)
+        self.layer_specs = upstream.get_layer_specs(spec_config)
         self.sparse = vllm_config.model_config.max_model_len > config.nano_topk
         if self.sparse:
             validate_sparse_operators()
@@ -138,7 +140,18 @@ class NanoModel(mistral5.Mistral5Model):
         )
 
 
-class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
+class _NanoStateCopy:
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        # GDP stores one complete convolution history and recurrent state per slot.
+        return get_temporal_copy_spec, get_temporal_copy_spec
+
+
+class AscendMistral5NanoForConditionalGeneration(_NanoStateCopy, upstream.ForConditionalGeneration):
+    """Use the Ascend state layout for the Pixtral text decoder."""
+
+
+class AscendMistral5NanoForCausalLM(_NanoStateCopy, upstream.ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)
         self.config = config = vllm_config.model_config.hf_text_config
@@ -172,7 +185,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
     def load_weights(self, weights):
         blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
         return load_nano_weights(
-            self, weights, lambda name: mistral5.map_mistral5_weight_name(name, blocks), self.model.sparse
+            self, weights, lambda name: upstream.map_weight_name(name, blocks), self.model.sparse
         )
 
 
